@@ -1,7 +1,8 @@
 """The always-resident half.
 
 Owns the keyboard hook, audio capture, the typing state machine, the recording
-indicator and the worker's lifecycle. Standard library and ctypes only -- no
+indicator and the worker's lifecycle -- and, beside the live dictation, the tray
+recorder (``recording.py``), which shares the same worker. Standard library and ctypes only -- no
 numpy, no sounddevice, no ML imports, ever. ``tests/test_architecture.py``
 enforces that.
 """
@@ -15,8 +16,9 @@ from pathlib import Path
 
 from .core.config import Config
 from .core.hotkey_state import HotkeyMachine, Signal
-from .core.protocol import Msg
+from .core.protocol import RECORDING_REPLIES, Msg
 from .core.typing_state import TypingState
+from .recording import RecordingManager
 from .win import keys, sendinput
 from .win.audio import Recorder
 from .win.hook import KeyboardHook
@@ -62,6 +64,18 @@ class Supervisor:
             on_exit=self._on_worker_exit,
             log=lambda m: self.log(f"worker: {m}"),
         )
+        # Looked up on every use rather than captured, so whatever worker the
+        # supervisor holds -- including a test's fake -- is the one it drives.
+        self.recordings = RecordingManager(
+            config,
+            config_dir,
+            get_worker=lambda: self.worker,
+            worker_settings=self.worker_settings,
+            recorder_factory=lambda **kw: Recorder(**kw),
+            log=log,
+            live_active=lambda: self.dictating,
+        )
+        self.tray = None
 
         self.armed_at = 0.0
         self.session = 0
@@ -250,6 +264,11 @@ class Supervisor:
         return int(obj.get("session", -1)) == self.session
 
     def _on_worker_message(self, msg: Msg, obj: dict) -> None:
+        if msg in RECORDING_REPLIES:
+            # Never under self._lock: the recording has its own, and nothing
+            # it does may hold up the live dictation's typing.
+            self.recordings.on_worker_message(msg, obj)
+            return
         with self._lock:
             if (
                 msg in (Msg.PREVIEW, Msg.COMMIT, Msg.DONE, Msg.PENDING)
@@ -625,13 +644,20 @@ class Supervisor:
         while not self.stopping.is_set():
             time.sleep(IDLE_CHECK_INTERVAL)
             self._check_finalize_timeout()
-            with self._lock:
-                if self.dictating or not self.worker.alive:
-                    continue
-                minutes = self.config.idle_exit_minutes(on_battery())
-                if self.worker.idle_seconds() > minutes * 60:
-                    self.log(f"worker idle for {minutes} min; stopping it")
-                    self.worker.stop()
+            self._evict_if_idle()
+
+    def _evict_if_idle(self) -> None:
+        with self._lock:
+            if self.dictating or not self.worker.alive:
+                return
+            if self.recordings.busy:
+                # Idle as far as the pipe can tell -- a recording's audio goes
+                # through a file -- but very much in use.
+                return
+            minutes = self.config.idle_exit_minutes(on_battery())
+            if self.worker.idle_seconds() > minutes * 60:
+                self.log(f"worker idle for {minutes} min; stopping it")
+                self.worker.stop()
 
     # -- run -------------------------------------------------------------
 
@@ -659,6 +685,16 @@ class Supervisor:
             target=self._signal_loop, name="lwstt-signals", daemon=True
         )
         self._signal_thread.start()
+        self.recordings.start()
+        if self.config.recording.enabled:
+            try:
+                from .win.tray import TrayUI
+
+                self.tray = TrayUI(self.recordings, log=self.log)
+                self.tray.start()
+            except Exception as exc:
+                # The recorder is an extra; it must never cost the dictation.
+                self.log(f"tray recorder unavailable: {exc}")
         if self.config.runtime.preload_on_start:
             self.worker.start()
 
@@ -677,6 +713,11 @@ class Supervisor:
             except Exception:
                 pass
         self.dot.destroy()
+        # Before the worker goes: closes the microphone and the WAV, leaving
+        # anything unfinished to resume on the next start.
+        self.recordings.shutdown()
+        if self.tray:
+            self.tray.stop()
         self.worker.stop()
         if self.hook:
             self.hook.uninstall()

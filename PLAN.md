@@ -364,7 +364,8 @@ abort, silent on commit (the text appearing is its own confirmation).
 
 ### Recording indicator
 
-**No persistent tray icon.** Nothing in the notification area while idle.
+**No persistent tray icon** for the dictation. (The tray *recorder* added one
+later, for a different job -- see *Long recordings*.)
 
 While recording, a small red dot appears beside the notification area, next to the
 microphone-in-use glyph Windows already shows. Glanceable confirmation without a beep, and
@@ -876,6 +877,112 @@ absolute path — no cache indirection, no snapshot hashes:
 Steps 3–5 are the substance and are individually small. The long tail is Windows
 integration: autostart, mic device selection, and keeping the held keys from leaking into
 the target app.
+
+## Long recordings: the tray recorder
+
+Push-to-talk assumes your hands are free to hold two keys. For a long spoken
+prompt delivered while reviewing a UI -- clicking, scrolling, switching windows
+-- they are not, and the text does not belong at a caret anyway: it belongs in a
+file whose path is pasted into a coding agent. So there is a second front end
+over the same pipeline: a tray icon with Record and Stop, transcribing to a
+file.
+
+### What it promises
+
+- **The path exists before the words do.** It is created at Record and shown
+  straight away, so it can be pasted into an agent while transcription is still
+  finishing. Until then the file holds a placeholder whose first line is a
+  marker no speech produces, and which tells an agent in plain words that this
+  is not the prompt and to read the file again. The finished text replaces it
+  with one atomic rename: a reader sees one or the other, never half of each.
+  Writing partial text with an "in progress" footer was considered and
+  rejected -- an agent that reads half a prompt may act on it.
+- **Just the words.** No timestamps, no header. Paragraph breaks at pauses of
+  three seconds or more, and every ~700 characters at the next chunk boundary
+  regardless, because agents' file readers truncate lines at about 2,000
+  characters and a two-hour monologue joined with spaces is one line.
+- **One recording at a time.** Record stays disabled until the last one is
+  fully transcribed. The popup says how much audio is left.
+- **Nothing reaches the clipboard unless clicked.** Copying on Stop would
+  silently replace whatever the user had copied.
+
+### Same worker, same model, live first
+
+The recording is a second job inside the existing worker, not a second
+worker. Two workers would mean two copies of the model on an 8 GB card, and two
+processes competing for the GPU with no way to rank them. Inside one worker
+there is one processing thread, so nothing ever runs on the model concurrently,
+and ranking is just the order work is picked: **no recording chunk starts while
+the live dictation is in progress and has speech buffered.** The recording
+catches up in the pauses and after release.
+
+That is not preemption -- a CTranslate2 call cannot be interrupted -- so the
+most a recording can cost a dictation is the one chunk already running when the
+keys go down, a few tenths of a second. Measured by replaying real dictations
+from `logs/` at real-time speed with a 4.5-minute recording backlog waiting:
+release-to-`DONE` stayed in the same 0.4-1.0 s band as with no recording at all,
+and the backlog cleared 18 s after release.
+
+Model slots are keyed by weights, so every pass that names the same model
+shares one loaded copy. Before this the worker only shared preview and final
+when their paths matched; now a recording and a dictation share too, and a
+slot the recording still needs is not freed when a dictation's settings change.
+
+### The audio goes to disk, not down the pipe
+
+The supervisor writes the recording to a WAV as it is captured (header fixed at
+44 bytes, so PCM byte *n* is always at offset 44 + *n*), and the worker reads
+that file as it grows. Three reasons:
+
+- **It survives the worker.** The worker is disposable by design: evicted when
+  idle, replaced after a poisoned pipe, possibly crashed. A two-hour recording
+  held in its memory would die with it. On disk, the supervisor hands the job
+  to the next worker with the byte offset of the last finished chunk, and it
+  carries on. Every reply carries an epoch, so a late reply from a dead worker
+  can never be counted twice.
+- **It survives the app.** Progress is journalled beside the WAV, so if the
+  whole app stops part-way, the next start finishes the transcript into the
+  same file whose path was already handed out.
+- **It never queues ahead of live audio.** Streaming hours of PCM through the
+  same pipe would put the recording's backlog between the live dictation and
+  the worker.
+
+The worker reads at most 30 s ahead and the chunker sees at most one chunk plus
+its closing pause at a time -- exactly what the live path sees. Shown a whole
+backlog, `decide()` finds a trailing pause past `max_chunk_s` before it applies
+the cap and returns over-long chunks; caught by a test before it shipped.
+
+### Robustness
+
+- A worker that holds the job but sends nothing for 90 s while audio is waiting
+  (240 s before the model has loaded) is wedged: it is killed and the job
+  resumes in a fresh one. Not while a live dictation is running -- starving
+  the recording then is the design, not a hang.
+- Three restarts in a row without progress give up: the transcript is written
+  with what was finished and a clear `[TRANSCRIPTION INCOMPLETE ...]` note
+  saying where the audio is.
+- A chunk that fails twice becomes a visible `[transcription failed for
+  1:23-1:35 ...]` in the text rather than a silent gap.
+- The idle eviction skips the worker while a recording needs it. Its pipe goes
+  quiet -- the audio arrives by file -- so the old test of "idle" would kill it.
+
+### The tray icon, despite the rejection above
+
+*Recording indicator* rejects `Shell_NotifyIcon` for the dictation, because an
+icon that only exists while recording would land in Windows 11's overflow and
+go unseen. The recorder's icon is permanent and is something you go to, not
+something that must catch your eye -- the crimson square beside the tray does
+that. Pinned out of the overflow once, it stays.
+
+The popup is drawn with GDI through `ctypes`, like the dot. `tkinter` is stdlib,
+but it is a Tcl runtime in a process meant to idle at ~25 MB, and it wants to
+own its thread's event loop; a separate UI process was the other option and
+would have needed its own IPC for a 384-pixel window. It runs on its own thread
+with its own message loop, never the hook's: a slow paint or a click that opens
+the microphone must not be able to stall keyboard input. It reaches the
+supervisor only through `RecordingManager`, whose lock is never the
+supervisor's, and worker replies for the recording are routed there before the
+supervisor's lock is taken.
 
 ## Open questions
 

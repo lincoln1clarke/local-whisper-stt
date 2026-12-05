@@ -76,5 +76,10 @@
     "format": "opus",
     "encoder": "ffmpeg",
     "bitrate_kbps": 24
+  },
+  "recording": {
+    "enabled": true,
+    "max_minutes": 240,
+    "indicator": true
   }
 }

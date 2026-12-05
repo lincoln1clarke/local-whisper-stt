@@ -42,6 +42,12 @@ LWA_ALPHA = 0x00000002
 
 DOT_SIZE = 10
 DOT_COLOR = 0x0000E0  # COLORREF is 0x00BBGGRR -- this is red.
+# The tray recorder's mark: a square, in crimson, so the two never look alike
+# when both are up at once (a live dictation during a long recording).
+SQUARE_COLOR = 0x3C14DC  # RGB(220, 20, 60)
+SQUARE_SIZE = 9
+# Left of where the dot sits, so both fit side by side.
+SQUARE_OFFSET = DOT_SIZE + 6
 
 LRESULT = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
 
@@ -116,32 +122,46 @@ def tray_rect() -> tuple[int, int, int, int] | None:
     return rect.left, rect.top, rect.right, rect.bottom
 
 
-def dot_position() -> tuple[int, int]:
+def dot_position(size: int = DOT_SIZE, offset: int = 0) -> tuple[int, int]:
     """Where to put the dot: just left of the notification area.
 
     Falls back to the bottom-right corner above the taskbar when the tray rect
     cannot be resolved (unusual taskbar placement, multi-monitor oddities).
+    ``offset`` moves it further left, so two indicators can sit side by side.
     """
     rect = tray_rect()
     if rect:
         left, top, _right, bottom = rect
-        x = left - DOT_SIZE - 6
-        y = top + (bottom - top - DOT_SIZE) // 2
+        x = left - size - 6 - offset
+        y = top + (bottom - top - size) // 2
         if x > 0 and y > 0:
             return x, y
     screen_w = user32.GetSystemMetrics(0)
     screen_h = user32.GetSystemMetrics(1)
-    return screen_w - 120, screen_h - 60
+    return screen_w - 120 - offset, screen_h - 60
 
 
 class RecordingDot:
     """Shown only while recording. Never interactive."""
 
     _CLASS_NAME = "LwsttRecordingDot"
-    _class_registered = False
+    # The fill comes from the window class's brush, so each colour is a class.
+    _registered: set[str] = set()
 
-    def __init__(self, size: int = DOT_SIZE) -> None:
+    def __init__(
+        self,
+        size: int = DOT_SIZE,
+        color: int = DOT_COLOR,
+        square: bool = False,
+        offset: int = 0,
+    ) -> None:
         self.size = size
+        self.color = color
+        self.square = square
+        self.offset = offset
+        self._class_name = (
+            self._CLASS_NAME if color == DOT_COLOR else f"{self._CLASS_NAME}{color:06X}"
+        )
         self._hwnd = None
         self._brush = None
         self._proc = WNDPROC(self._wndproc)
@@ -152,21 +172,21 @@ class RecordingDot:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _ensure_class(self) -> None:
-        if RecordingDot._class_registered:
+        if self._class_name in RecordingDot._registered:
             return
-        self._brush = gdi32.CreateSolidBrush(DOT_COLOR)
+        self._brush = gdi32.CreateSolidBrush(self.color)
         wc = WNDCLASSW()
         wc.lpfnWndProc = self._proc
         wc.hInstance = kernel32.GetModuleHandleW(None)
         wc.hbrBackground = self._brush
-        wc.lpszClassName = self._CLASS_NAME
+        wc.lpszClassName = self._class_name
         if not user32.RegisterClassW(ctypes.byref(wc)):
             raise ctypes.WinError(ctypes.get_last_error())
-        RecordingDot._class_registered = True
+        RecordingDot._registered.add(self._class_name)
 
     def _create(self) -> None:
         self._ensure_class()
-        x, y = dot_position()
+        x, y = dot_position(self.size, self.offset)
         style_ex = (
             WS_EX_LAYERED
             | WS_EX_TRANSPARENT
@@ -176,7 +196,7 @@ class RecordingDot:
         )
         self._hwnd = user32.CreateWindowExW(
             style_ex,
-            self._CLASS_NAME,
+            self._class_name,
             None,
             WS_POPUP,
             x,
@@ -190,9 +210,10 @@ class RecordingDot:
         )
         if not self._hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
-        # Round it off so it reads as a dot rather than a square.
-        region = gdi32.CreateEllipticRgn(0, 0, self.size, self.size)
-        user32.SetWindowRgn(self._hwnd, region, True)
+        if not self.square:
+            # Round it off so it reads as a dot rather than a square.
+            region = gdi32.CreateEllipticRgn(0, 0, self.size, self.size)
+            user32.SetWindowRgn(self._hwnd, region, True)
         user32.SetLayeredWindowAttributes(self._hwnd, 0, 230, LWA_ALPHA)
 
     def _reassert_topmost(self) -> None:
@@ -250,7 +271,7 @@ class RecordingDot:
         try:
             if self._hwnd is None:
                 self._create()
-            x, y = dot_position()
+            x, y = dot_position(self.size, self.offset)
             user32.SetWindowPos(
                 self._hwnd, HWND_TOPMOST, x, y, self.size, self.size,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,

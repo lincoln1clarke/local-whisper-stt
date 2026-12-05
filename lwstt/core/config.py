@@ -155,6 +155,22 @@ class LoggingSection:
 
 
 @dataclass
+class RecordingSection:
+    """The tray recorder: long recordings transcribed to a file, not typed.
+
+    Saved beside the dictation logs (``logging.dir``) whether or not dictation
+    logging is enabled -- the transcript is the whole point of a recording.
+    """
+
+    enabled: bool = True
+    # Only so a recording left running by mistake cannot fill the disk. The
+    # WAV costs ~115 MB an hour until it is compressed at the end.
+    max_minutes: int = 240
+    # The square beside the notification area while a recording is running.
+    indicator: bool = True
+
+
+@dataclass
 class Config:
     hotkey: HotkeySection = field(default_factory=HotkeySection)
     audio: AudioSection = field(default_factory=AudioSection)
@@ -168,6 +184,7 @@ class Config:
     runtime: RuntimeSection = field(default_factory=RuntimeSection)
     output: OutputSection = field(default_factory=OutputSection)
     logging: LoggingSection = field(default_factory=LoggingSection)
+    recording: RecordingSection = field(default_factory=RecordingSection)
 
     # -- power-state-aware accessors -------------------------------------
 
@@ -217,6 +234,7 @@ _POSITIVE_INT_FIELDS = {
     ("runtime", "idle_exit_minutes_battery"),
     ("logging", "bitrate_kbps"),
     ("output", "min_revision_interval_ms"),
+    ("recording", "max_minutes"),
 }
 
 

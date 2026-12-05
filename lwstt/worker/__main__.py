@@ -9,6 +9,14 @@ Threading: the reader thread only moves bytes, so pipe backpressure never
 depends on how long a transcription takes. All model work happens on the
 processing thread, which also serialises rolling finals -- two chunks closing in
 quick succession must not run concurrently on one model instance.
+
+Two kinds of work share that thread, and the models: the live dictation, and
+at most one long recording from the tray recorder. The live dictation always
+goes first. A recording chunk only runs while the live dictation is idle or
+has nothing buffered, so the most a recording can cost a live dictation is the
+one chunk already on the GPU when it starts -- a few tenths of a second. The
+recording's audio is read from the WAV file the supervisor is writing, not sent
+down the pipe, so it never queues ahead of live audio either.
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+from ..core import wavfile
 from ..core.chunker import Action, decide
 from ..core.protocol import FrameReader, Msg, decode_json, encode, encode_json
 from ..core.textproc import (
@@ -43,6 +52,43 @@ LOG_DRAIN_TIMEOUT_S = 10.0
 # VAD boundaries are unpadded (see asr.speech_segments), so extend the cut a
 # little to avoid clipping the tail of the last word.
 CUT_PAD_S = 0.25
+# How much of a recording's unprocessed audio to hold and run VAD over at once.
+# Comfortably more than max_chunk_s, which guarantees a cut inside it, so the
+# window never fills without producing a decision -- and the worker's memory
+# stays flat however long the recording runs.
+RECORDING_READ_AHEAD_S = 30.0
+# A chunk that fails to transcribe is retried once before it is given up as a
+# visible gap in the transcript.
+RECORDING_ATTEMPTS = 2
+
+
+class RecordingJob:
+    """A long recording being transcribed from a WAV file as it grows.
+
+    ``consumed`` is the PCM byte offset up to which every chunk is finished;
+    the supervisor resumes from it after a restart, so it only ever advances
+    past audio whose result has been sent.
+    """
+
+    def __init__(self, settings: dict) -> None:
+        self.settings = settings
+        self.job = str(settings.get("job", ""))
+        self.epoch = int(settings.get("epoch", 0))
+        self.wav = settings["wav"]
+        resume = settings.get("resume", {}) or {}
+        self.consumed = int(resume.get("consumed", 0))
+        self.chunk_index = int(resume.get("chunk", 0))
+        self.read_pos = self.consumed
+        total = settings.get("total")
+        self.total: int | None = int(total) if total is not None else None
+        self.open_pcm = bytearray()
+        self.slot: asr.ModelSlot | None = None
+        self.hotwords = ""
+        self.dirty = True
+        self.next_poll = 0.0
+
+    def tag(self) -> dict:
+        return {"job": self.job, "epoch": self.epoch}
 
 
 def log(message: str) -> None:
@@ -56,6 +102,11 @@ class Worker:
         self.inbox: "queue.Queue[tuple[Msg, bytes]]" = queue.Queue()
         self.preview_slot: asr.ModelSlot | None = None
         self.final_slot: asr.ModelSlot | None = None
+        # One slot per set of weights, shared by every pass that names them:
+        # the live preview, the live final and a recording all use the same
+        # loaded copy when they ask for the same model.
+        self.slots: dict[tuple, asr.ModelSlot] = {}
+        self.recording: RecordingJob | None = None
         self.settings: dict = {}
         self.running = True
         self.reset_dictation()
@@ -115,28 +166,55 @@ class Worker:
     def seconds(self, pcm: bytes | bytearray) -> float:
         return len(pcm) / (self.sample_rate * BYTES_PER_SAMPLE)
 
+    def slot_for(self, path: str, device: str, compute: str) -> asr.ModelSlot:
+        """The slot for these weights, creating it on first use.
+
+        Same weights for two passes share one slot rather than loading a
+        second copy. Halves VRAM and skips a redundant model load -- and it is
+        what puts a recording and a live dictation on the same loaded model.
+        """
+        key = (path, device, compute)
+        slot = self.slots.get(key)
+        if slot is None:
+            slot = self.slots[key] = asr.ModelSlot(path, device, compute)
+        return slot
+
+    def prune_slots(self) -> None:
+        """Forget slots nothing uses any more, so their VRAM can go."""
+        in_use = {
+            id(s)
+            for s in (
+                self.preview_slot,
+                self.final_slot,
+                self.recording.slot if self.recording else None,
+            )
+            if s is not None
+        }
+        for key, slot in list(self.slots.items()):
+            if id(slot) not in in_use:
+                del self.slots[key]
+
     def ensure_models(self) -> None:
         models = self.settings.get("models", {})
         device = models.get("device", "cuda")
         compute = models.get("compute_type", "float16")
-        if self.preview_slot is None or self.preview_slot.path != models.get("preview"):
-            self.preview_slot = asr.ModelSlot(models["preview"], device, compute)
-        if models.get("final") == models.get("preview"):
-            # Same weights for both passes: share one slot rather than loading a
-            # second copy. Halves VRAM and skips a redundant model load.
-            self.final_slot = self.preview_slot
-        elif self.final_slot is None or self.final_slot.path != models.get("final"):
-            self.final_slot = asr.ModelSlot(models["final"], device, compute)
+        self.preview_slot = self.slot_for(models["preview"], device, compute)
+        self.final_slot = self.slot_for(models["final"], device, compute)
+        self.prune_slots()
 
-    def vocabulary_prompt(self) -> str:
-        vocab = self.settings.get("vocabulary", {})
+    def vocabulary_prompt(
+        self, settings: dict | None = None, slot: asr.ModelSlot | None = None
+    ) -> str:
+        settings = self.settings if settings is None else settings
+        slot = slot or self.final_slot
+        vocab = settings.get("vocabulary", {})
         path = vocab.get("file")
         if not path:
             return ""
         terms = load_list(path)
         if not terms:
             return ""
-        counter = asr.count_tokens_with(self.final_slot) if self.final_slot else None
+        counter = asr.count_tokens_with(slot) if slot else None
         kept = (
             fit_to_budget(terms, int(vocab.get("max_tokens", 224)), counter)
             if counter
@@ -156,18 +234,20 @@ class Worker:
             return None
         return self.settings.get("_hotwords") or None
 
-    def fillers(self) -> list[str]:
-        cfg = self.settings.get("filler", {})
+    def fillers(self, settings: dict | None = None) -> list[str]:
+        settings = self.settings if settings is None else settings
+        cfg = settings.get("filler", {})
         if not cfg.get("enabled", True):
             return []
         return load_list(cfg.get("file", "filler.md"))
 
     # -- transcription ---------------------------------------------------
 
-    def clean(self, text: str) -> str:
+    def clean(self, text: str, settings: dict | None = None) -> str:
+        settings = self.settings if settings is None else settings
         text = normalize_newlines(text)
-        text = strip_fillers(text, self.fillers())
-        if self.settings.get("output", {}).get("capitalize_standalone_i", True):
+        text = strip_fillers(text, self.fillers(settings))
+        if settings.get("output", {}).get("capitalize_standalone_i", True):
             text = capitalize_standalone_i(text)
         return text.strip()
 
@@ -302,7 +382,9 @@ class Worker:
         )
 
         if result.action is Action.DROP:
-            # Silence only. Never hand this to the model.
+            # Silence only. Never hand this to the model -- but count it, or
+            # every segment timestamp after it in the log is early by this much.
+            self.chunk_offset += self.seconds(self.open_pcm)
             self.open_pcm.clear()
             self.last_preview_text = ""
             self.report_pending(False)
@@ -312,6 +394,157 @@ class Worker:
             return
         self.report_pending(bool(speech))
         self.run_preview()
+
+    # -- recordings ------------------------------------------------------
+
+    def live_has_priority(self) -> bool:
+        """Whether the live dictation needs the GPU next.
+
+        While the keys are held and speech is buffered, a live commit could
+        come due at any moment, so no recording chunk is started. A recording
+        catches up whenever the live dictation pauses, and after it ends.
+        """
+        return self.dictating and bool(self.pending or self.ended)
+
+    def recording_step(self) -> bool:
+        """Advance the recording by at most one chunk. True if it did model work."""
+        rec = self.recording
+        if rec is None or self.live_has_priority():
+            return False
+        now = time.monotonic()
+        if not rec.dirty and now < rec.next_poll:
+            return False
+        rec.next_poll = now + PROCESS_INTERVAL
+
+        rate = int(rec.settings.get("sample_rate", 16000))
+        bytes_per_s = rate * BYTES_PER_SAMPLE
+        limit = int(RECORDING_READ_AHEAD_S * rate) * BYTES_PER_SAMPLE
+        available = rec.total if rec.total is not None else wavfile.pcm_bytes_on_disk(rec.wav)
+        want = min(limit - len(rec.open_pcm), available - rec.read_pos)
+        if want > 0:
+            data = wavfile.read_pcm(rec.wav, rec.read_pos, want)
+            if data:
+                rec.open_pcm.extend(data)
+                rec.read_pos += len(data)
+                rec.dirty = True
+        ended = rec.total is not None and rec.read_pos >= rec.total
+
+        if not rec.open_pcm:
+            if ended:
+                self.send_json(Msg.REC_DONE, {**rec.tag(), "consumed": rec.consumed})
+                self.recording = None
+                self.prune_slots()
+            return False
+        if not rec.dirty:
+            return False
+        rec.dirty = False
+
+        chunking = rec.settings.get("chunking", {})
+        gap_s = chunking.get("silence_gap_ms", 800) / 1000.0
+        max_chunk_s = float(chunking.get("max_chunk_s", 25.0))
+        # The chunker sees no more than the live path ever would: one chunk
+        # plus the pause that closes it. Shown a whole backlog, it would find a
+        # trailing pause past max_chunk_s before applying the cap, and return
+        # chunks far longer than any live dictation produces.
+        window_bytes = int((max_chunk_s + gap_s) * rate) * BYTES_PER_SAMPLE
+        window = bytes(rec.open_pcm[:window_bytes])
+        final_window = ended and len(rec.open_pcm) <= window_bytes
+        speech = asr.speech_segments(asr.pcm_to_float(window), rate)
+        result = decide(speech, len(window) / bytes_per_s, gap_s, max_chunk_s, ended=final_window)
+        if result.action is Action.DROP:
+            # Silence only, so never handed to the model. Still progress. The
+            # last second is held back unless this is the very end: VAD can
+            # miss a word that only starts at the window's edge, and it will
+            # be seen whole next time.
+            keep = 0 if final_window else bytes_per_s
+            drop = max(BYTES_PER_SAMPLE, len(window) - keep)
+            del rec.open_pcm[:drop]
+            rec.consumed += drop
+            rec.dirty = True
+            self.send_json(Msg.REC_PROGRESS, {**rec.tag(), "consumed": rec.consumed})
+            return False
+        if result.action is Action.CONTINUE:
+            if len(window) < window_bytes:
+                return False  # waiting for more audio
+            # Cannot happen: a window longer than max_chunk_s always yields a
+            # cut. Guarded so a misconfiguration can never stall the job.
+            result = decide(speech, len(window) / bytes_per_s, 0.0, 0.0, ended=True)
+        self.close_recording_chunk(rec, result.cut_at, speech, bytes_per_s)
+        rec.dirty = True
+        return True
+
+    def close_recording_chunk(self, rec: RecordingJob, cut_at: float, speech, bytes_per_s: int) -> None:
+        cut_bytes = int((cut_at + CUT_PAD_S) * bytes_per_s / BYTES_PER_SAMPLE) * BYTES_PER_SAMPLE
+        cut_bytes = max(BYTES_PER_SAMPLE, min(cut_bytes, len(rec.open_pcm)))
+        head = bytes(rec.open_pcm[:cut_bytes])
+        offset_s = rec.consumed / bytes_per_s
+        final_cfg = rec.settings.get("final", {})
+
+        segments = None
+        error = ""
+        for _attempt in range(RECORDING_ATTEMPTS):
+            try:
+                segments = asr.transcribe(
+                    rec.slot,
+                    asr.pcm_to_float(head),
+                    language=final_cfg.get("language", "en"),
+                    beam_size=final_cfg.get("beam_size", 5),
+                    hotwords=rec.hotwords or None,
+                    condition_on_previous_text=final_cfg.get(
+                        "condition_on_previous_text", False
+                    ),
+                    vad_filter=final_cfg.get("vad_filter", True),
+                )
+                break
+            except Exception as exc:
+                error = str(exc)
+                log(f"recording chunk failed: {exc}\n{traceback.format_exc()}")
+
+        del rec.open_pcm[:cut_bytes]
+        rec.consumed += cut_bytes
+        first = speech[0].start if speech else 0.0
+        payload = {
+            **rec.tag(),
+            "chunk": rec.chunk_index,
+            "start": round(offset_s + min(first, cut_at), 3),
+            "end": round(offset_s + cut_at, 3),
+            "consumed": rec.consumed,
+        }
+        rec.chunk_index += 1
+        if segments is None:
+            # Given up on, not skipped silently: the supervisor writes a
+            # visible gap into the transcript at this point.
+            self.send_json(Msg.REC_COMMIT, {**payload, "text": "", "failed": error, "segments": []})
+            return
+        self.send_json(
+            Msg.REC_COMMIT,
+            {
+                **payload,
+                "text": self.clean(asr.segments_text(segments), rec.settings),
+                "segments": [
+                    {
+                        "start": round(offset_s + s.start, 3),
+                        "end": round(offset_s + s.end, 3),
+                        "text": s.text,
+                    }
+                    for s in segments
+                ],
+            },
+        )
+
+    def start_recording(self, settings: dict) -> None:
+        rec = RecordingJob(settings)
+        models = settings.get("models", {})
+        rec.slot = self.slot_for(
+            models["final"],
+            models.get("device", "cuda"),
+            models.get("compute_type", "float16"),
+        )
+        self.recording = rec
+        self.prune_slots()
+        rec.slot.get()  # load now, so READY means ready
+        rec.hotwords = self.vocabulary_prompt(settings, rec.slot)
+        self.send_json(Msg.REC_READY, rec.tag())
 
     # -- logging ---------------------------------------------------------
 
@@ -412,6 +645,23 @@ class Worker:
         elif msg is Msg.ABORT:
             self.reset_dictation()
 
+        elif msg is Msg.REC_START:
+            self.start_recording(decode_json(payload))
+
+        elif msg is Msg.REC_END:
+            obj = decode_json(payload)
+            rec = self.recording
+            if rec and rec.job == str(obj.get("job")):
+                rec.total = int(obj["total"])
+                rec.dirty = True
+
+        elif msg is Msg.REC_ABORT:
+            obj = decode_json(payload) if payload else {}
+            rec = self.recording
+            if rec and rec.job == str(obj.get("job", rec.job)):
+                self.recording = None
+                self.prune_slots()
+
         elif msg is Msg.PING:
             self.send_json(
                 Msg.PONG,
@@ -419,11 +669,29 @@ class Worker:
                     "preview_loaded": bool(self.preview_slot and self.preview_slot.loaded),
                     "final_loaded": bool(self.final_slot and self.final_slot.loaded),
                     "dictating": self.dictating,
+                    "recording": self.recording is not None,
                 },
             )
 
         elif msg is Msg.SHUTDOWN:
             self.running = False
+
+    def dispatch(self, msg: Msg, payload: bytes) -> None:
+        try:
+            self.handle(msg, payload)
+        except Exception as exc:
+            log(f"handler error for {msg}: {exc}\n{traceback.format_exc()}")
+            if msg in (Msg.REC_START, Msg.REC_END, Msg.REC_ABORT):
+                self.fail_recording(str(exc))
+            else:
+                self.send_json(Msg.ERROR, {"message": str(exc)})
+
+    def fail_recording(self, message: str) -> None:
+        """Drop the recording job and say so; the supervisor decides what next."""
+        rec = self.recording
+        self.recording = None
+        tag = rec.tag() if rec else {}
+        self.send_json(Msg.REC_ERROR, {**tag, "message": message})
 
     def run(self) -> None:
         threading.Thread(target=self.read_stdin, name="lwstt-worker-reader", daemon=True).start()
@@ -434,11 +702,17 @@ class Worker:
             except queue.Empty:
                 pass
             else:
-                try:
-                    self.handle(msg, payload)
-                except Exception as exc:
-                    log(f"handler error for {msg}: {exc}\n{traceback.format_exc()}")
-                    self.send_json(Msg.ERROR, {"message": str(exc)})
+                self.dispatch(msg, payload)
+                # Everything else already waiting, too. A recording chunk can
+                # hold this thread for a few tenths of a second, and live audio
+                # arrives every 50 ms; taking one message per pass would let it
+                # pile up behind the recording.
+                while self.running:
+                    try:
+                        msg, payload = self.inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    self.dispatch(msg, payload)
 
             # Deliberately on a clock rather than "whenever the inbox is empty".
             # Audio arrives every ~50 ms, so a queue-empty trigger starves under
@@ -451,6 +725,14 @@ class Worker:
                 except Exception as exc:
                     log(f"processing error: {exc}\n{traceback.format_exc()}")
                     self.send_json(Msg.ERROR, {"message": str(exc)})
+
+            # After the live pass, and only if it can spare the GPU.
+            if self.recording is not None:
+                try:
+                    self.recording_step()
+                except Exception as exc:
+                    log(f"recording error: {exc}\n{traceback.format_exc()}")
+                    self.fail_recording(str(exc))
 
 
 def main() -> int:

@@ -46,6 +46,8 @@ import sys
 import lwstt.supervisor          # noqa: F401
 import lwstt.worker_client       # noqa: F401
 import lwstt.control             # noqa: F401
+import lwstt.recording           # noqa: F401
+import lwstt.win.tray            # noqa: F401
 forbidden = {FORBIDDEN_IN_SUPERVISOR!r}
 leaked = sorted(m for m in forbidden if m in sys.modules)
 print("LEAKED:" + ",".join(leaked))
@@ -61,6 +63,7 @@ print("LEAKED:" + ",".join(leaked))
 import sys
 from lwstt.core import chunker, config, diff, hotkey_state, protocol, textproc
 from lwstt.core import typing_state, wordlists       # noqa: F401
+from lwstt.core import transcript, tray_view, wavfile  # noqa: F401
 forbidden = {FORBIDDEN_IN_SUPERVISOR!r} + ["ctypes"]
 leaked = sorted(m for m in forbidden if m in sys.modules)
 print("LEAKED:" + ",".join(leaked))
@@ -109,6 +112,13 @@ class TestSourceLevelConstraints:
         assert "from .worker import" not in text
         assert "import lwstt.worker" not in text
 
+    def test_recorder_ui_is_not_a_third_party_toolkit(self):
+        """The popup is GDI through ctypes; tkinter would add a runtime to the
+        resident process for one small window."""
+        for name in ("recording.py", "win/tray.py"):
+            text = (ROOT / "lwstt" / name).read_text(encoding="utf-8")
+            assert "import tkinter" not in text and "PyQt" not in text and "wx" not in text.split()
+
     def test_worker_is_launched_as_a_subprocess_not_imported(self):
         text = (ROOT / "lwstt" / "worker_client.py").read_text(encoding="utf-8")
         assert '"-m", "lwstt.worker"' in text
@@ -137,6 +147,7 @@ class TestPackagedDefaults:
         assert shipped.chunking == defaults.chunking
         assert shipped.output == defaults.output
         assert shipped.final == defaults.final
+        assert shipped.recording == defaults.recording
 
     def test_shipped_word_lists_parse(self):
         from lwstt.core.wordlists import load_list

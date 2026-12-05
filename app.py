@@ -5,6 +5,8 @@
     python  app.py --reload     re-read config.json and the word lists
     python  app.py --quit       stop it
     python  app.py --list-devices
+    python  app.py --record | --stop-recording | --recording | --show
+                                the tray recorder, from a script
 
 A second launch does not start a rival hook: it becomes a client and talks to
 the running instance over the control pipe.
@@ -127,8 +129,28 @@ def run_supervisor() -> int:
                 else None,
                 "on_battery": on_battery(),
                 "battery_percent": battery_percent(),
+                "recording": recording_status(),
             }
+        if command == "record":
+            return supervisor.recordings.start_recording()
+        if command == "stop-recording":
+            return supervisor.recordings.stop_recording()
+        if command == "recording":
+            return {"ok": True, **recording_status()}
+        if command == "show":
+            if supervisor.tray:
+                supervisor.tray.show_popup()
+                return {"ok": True}
+            return {"ok": False, "error": "the tray recorder is not running"}
         return {"ok": False, "error": f"unknown command: {command!r}"}
+
+    def recording_status() -> dict:
+        from dataclasses import asdict
+
+        status = asdict(supervisor.recordings.status())
+        for key in ("elapsed_s", "audio_s", "remaining_s"):
+            status[key] = round(status[key], 1)
+        return status
 
     def threading_stop() -> None:
         supervisor.stopping.set()
@@ -162,6 +184,10 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--reload", action="store_true", help="re-read config and word lists")
     group.add_argument("--status", action="store_true", help="report worker and power state")
     group.add_argument("--list-devices", action="store_true", help="enumerate microphones")
+    group.add_argument("--record", action="store_true", help="start a tray recording")
+    group.add_argument("--stop-recording", action="store_true", help="stop the tray recording")
+    group.add_argument("--recording", action="store_true", help="tray recording status")
+    group.add_argument("--show", action="store_true", help="open the tray recorder popup")
     args = parser.parse_args(argv)
 
     if args.list_devices:
@@ -172,6 +198,14 @@ def main(argv: list[str] | None = None) -> int:
         return send("reload")
     if args.status:
         return send("status")
+    if args.record:
+        return send("record")
+    if args.stop_recording:
+        return send("stop-recording")
+    if args.recording:
+        return send("recording")
+    if args.show:
+        return send("show")
     return run_supervisor()
 
 

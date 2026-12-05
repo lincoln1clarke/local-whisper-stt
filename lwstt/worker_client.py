@@ -37,6 +37,12 @@ class WorkerClient:
         self._reader: threading.Thread | None = None
         self._stderr_pump: threading.Thread | None = None
         self._write_lock = threading.Lock()
+        # Two callers can now want a worker at once -- a dictation and the
+        # tray recorder -- and must not both spawn one.
+        self._lifecycle_lock = threading.Lock()
+        # Bumped on every spawn, so a recording job can tell that the process
+        # it was handed to is gone and resume in the new one.
+        self.generation = 0
         # Set when a write fails part-way. Anything sent afterwards would be
         # read as a continuation of the half-written frame.
         self._stream_broken = False
@@ -50,6 +56,10 @@ class WorkerClient:
         return self._process is not None and self._process.poll() is None
 
     def start(self) -> None:
+        with self._lifecycle_lock:
+            self._spawn()
+
+    def _spawn(self) -> None:
         if self.alive:
             return
         env = dict(os.environ)
@@ -66,6 +76,7 @@ class WorkerClient:
             creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         self._stream_broken = False
+        self.generation += 1
         self._reader = threading.Thread(target=self._read_loop, name="lwstt-worker-out", daemon=True)
         self._reader.start()
         self._stderr_pump = threading.Thread(
@@ -85,7 +96,8 @@ class WorkerClient:
         process = self._process
         if process is None or process.poll() is not None:
             with self._write_lock:
-                self._process = None
+                if self._process is process:
+                    self._process = None
             self.models_loaded = False
             return
         try:
@@ -98,8 +110,11 @@ class WorkerClient:
         # Under the lock: a sender mid-write must not find _process swapped out
         # from under it, nor start writing to a process that is being torn down.
         with self._write_lock:
-            self._process = None
-            self._stream_broken = False
+            # Only if nobody has spawned a replacement meanwhile -- clearing a
+            # newer process would orphan it, still holding its VRAM.
+            if self._process is process:
+                self._process = None
+                self._stream_broken = False
         self.models_loaded = False
 
     # -- io --------------------------------------------------------------
@@ -173,19 +188,32 @@ class WorkerClient:
     def start_dictation(self, settings: dict) -> bool:
         # A poisoned stream cannot be recovered by writing to it; replace the
         # process so the next dictation starts from a clean pipe.
+        return self._start_job(Msg.START, settings)
+
+    def _start_job(self, msg: Msg, settings: dict) -> bool:
         if self._stream_broken:
             self._log("restarting the worker: previous stream was poisoned")
             self.stop()
         if not self.alive:
             self.start()
         try:
-            payload = encode_json(Msg.START, settings)
+            payload = encode_json(msg, settings)
         except Exception as exc:
             self._log(f"could not encode settings: {exc}")
             return False
         return self._write(payload)
 
+    # -- recordings ------------------------------------------------------
 
+    def start_recording(self, settings: dict) -> bool:
+        """Hand the worker a recording to transcribe (or resume) from its WAV."""
+        return self._start_job(Msg.REC_START, settings)
+
+    def end_recording(self, job: str, total: int) -> bool:
+        return self._write(encode_json(Msg.REC_END, {"job": job, "total": total}))
+
+    def abort_recording(self, job: str) -> bool:
+        return self._write(encode_json(Msg.REC_ABORT, {"job": job}))
 
     def send_audio(self, pcm: bytes) -> bool:
         if not pcm:

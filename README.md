@@ -36,6 +36,54 @@ Dictations of any length work the same way. Because each phrase is finalised as
 you speak it, releasing after 45 minutes costs the same ~0.5 s as releasing
 after 5 seconds.
 
+## Long recordings: the tray recorder
+
+For talking at length while doing something else with your hands -- reviewing
+a UI, clicking around -- there is a recorder in the notification area. It saves
+a transcript to a file instead of typing, so the path can be handed to a coding
+agent.
+
+1. Click the microphone in the tray, then **Record**. Close the popup (or just
+   click away); it keeps recording. A crimson **square** beside the tray, and a
+   red tray icon, show it is running.
+2. Click the icon again and **Stop**.
+3. Click the path to copy it. Paste it to your agent.
+
+The path exists from the moment you press Record, and it never changes. Until
+the transcript is finished the file holds a placeholder that says, in words an
+agent will not mistake, that this is not the transcript yet and to read the file
+again shortly. The finished text replaces it in one atomic rename. It is just
+the words -- no timestamps -- with paragraph breaks at long pauses.
+
+It transcribes **as you talk**, with the same VAD chunking as the hotkey and
+each chunk transcribed exactly once, so pressing Stop leaves only the last few
+seconds to do. While anything is still being transcribed the popup shows a
+spinner and how much audio is left, and a new recording cannot start until it
+finishes. The clock button lists recent recordings; click one to copy its path.
+Nothing is ever put on the clipboard unless you click.
+
+**It shares the dictation's worker and its loaded model** -- there is never a
+second copy on the GPU -- and the hotkey always goes first. While you are
+holding the keys with speech buffered, no recording chunk starts; the recording
+catches up in the pauses and after you release. Measured on real dictations,
+release latency is unchanged with minutes of recording backlog waiting.
+
+Files sit beside the dictation logs: `logs/YYYY-MM-DD/rec-HHMMSS-xxxxxx.txt`,
+plus `.opus` audio and a `.json` with per-segment timestamps. They are saved
+even when `logging.enabled` is false -- the transcript is the point.
+
+The audio is written to disk as it is captured and the worker reads it from
+there, so a recording survives the worker crashing or being restarted: it picks
+up from the last finished chunk. If the whole app stops part-way, the next
+start finishes the transcript into the same file.
+
+The microphone is open for as long as it records; the hotkey can still be used
+at the same time, and what you say into it is captured by both.
+
+Windows 11 hides new tray icons in the overflow (`^`). Drag it out onto the
+taskbar once, or turn it on under *Settings > Personalization > Taskbar > Other
+system tray icons*, and it stays.
+
 ## Running it
 
 ```
@@ -44,6 +92,10 @@ python app.py --status              worker state, power state
 python app.py --reload              re-read config.json
 python app.py --quit                stop
 python app.py --list-devices        enumerate microphones
+python app.py --record              start a tray recording (prints its path)
+python app.py --stop-recording      stop it
+python app.py --recording           its state and how much audio is left
+python app.py --show                open the tray popup
 ```
 
 A second launch does not start a rival instance; it sends a command to the
@@ -101,6 +153,8 @@ The settings most worth touching:
 | `preview.window_s` | 0 | 0 previews for the whole dictation. Set it to, say, 10 and only the first ten seconds are previewed -- enough to see it is working -- after which each finished chunk is typed once and only the markers after it change: `~~` while it is recording with nothing waiting, `~\|~` while it holds speech whose text has not been typed yet. For targets that redraw slowly enough to fall behind the retyping, terminals above all. Text then arrives a chunk at a time, up to `chunking.max_chunk_s` behind your voice. |
 | `output.marker_pending` | `\|` | The character between the markers in that state. The same caution about auto-pairing applies. |
 | `models.final_ac` | turbo | `faster-whisper-large-v3` is more accurate for ~0.5 s more per chunk. |
+| `recording.enabled` | true | The tray recorder. Off removes the icon entirely. |
+| `recording.max_minutes` | 240 | A recording left running stops itself here. Not a limit you should meet. |
 
 ## How it is put together
 
@@ -110,10 +164,13 @@ a small idle footprint.
 - **Supervisor** (`lwstt/supervisor.py`) is always resident at ~25 MB and
   contains **no third-party code at all** -- stdlib and `ctypes` only. It owns
   the keyboard hook, audio capture (`winmm`), the typing state machine, the
-  recording dot and the worker's lifecycle.
+  recording dot and the worker's lifecycle. The tray recorder lives here too
+  (`lwstt/recording.py`, `lwstt/win/tray.py`): its popup is drawn with GDI on
+  a thread of its own, never the one running the keyboard hook.
 - **Worker** (`lwstt/worker/`) is spawned on first use and killed after 15
-  minutes idle, returning all of its RAM and VRAM. It holds faster-whisper,
-  the VAD, the models and logging.
+  minutes idle -- never while a recording needs it -- returning all of its RAM
+  and VRAM. It holds faster-whisper, the VAD, the models and logging, and runs
+  the live dictation and a recording side by side on one loaded model.
 
 `lwstt/core/` is pure logic -- no Windows, no ML -- and is where nearly all the
 tests point.
@@ -121,8 +178,8 @@ tests point.
 ## Tests
 
 ```
-pytest              350 fast tests
-pytest -m slow      32 more, needing the models and a GPU
+pytest              571 fast tests
+pytest -m slow      34 more, needing the models and a GPU
 ```
 
 The slow tests transcribe real speech synthesised by Windows SAPI

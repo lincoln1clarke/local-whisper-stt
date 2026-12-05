@@ -115,6 +115,28 @@ subprocess and checking `sys.modules`.
 Models live in `%USERPROFILE%\ai-models\` and are loaded only by the worker,
 which is spawned on demand and evicted after 15 idle minutes.
 
+## The tray recorder shares the worker; keep its locks and threads apart
+
+The tray recorder (`lwstt/recording.py`, `lwstt/win/tray.py`, the `REC_*`
+messages) runs a long recording through the **same worker and the same loaded
+model** as the hotkey. Three things hold that together, and each looks
+removable:
+
+- **One processing thread in the worker.** That is what stops two passes ever
+  running on the model at once, and what lets the live dictation go first
+  (`live_has_priority`). Do not give the recording a thread of its own.
+- **Recording replies never take the supervisor's `_lock`.** `_on_worker_message`
+  routes `RECORDING_REPLIES` to `RecordingManager` first. The live dictation's
+  lock is the one the keyboard hook waits on; anything the recorder does under
+  it can stall keyboard input.
+- **The popup has its own thread and message loop**, never the main thread
+  that runs the hook. Its window procedure opens the microphone and writes
+  files.
+
+The recording's audio goes to a WAV the worker reads, not down the pipe, so the
+pipe looks idle during a recording: `_evict_if_idle` must keep checking
+`recordings.busy`, or the worker is killed mid-recording every 15 minutes.
+
 ## A dead hotkey usually means the target is elevated
 
 If a bug report says the app does nothing at all — no markers, no text, nothing
@@ -144,8 +166,8 @@ this to users; keep the two in step.
 ## Tests
 
 ```
-.venv\Scripts\python -m pytest tests\ -q            # 469 fast, no GPU
-.venv\Scripts\python -m pytest tests\ -q -m slow    # 33, real models on the GPU
+.venv\Scripts\python -m pytest tests\ -q            # 571 fast, no GPU
+.venv\Scripts\python -m pytest tests\ -q -m slow    # 34, real models on the GPU
 ```
 
 Slow tests spawn real worker subprocesses and load both models from disk; they

@@ -40,6 +40,12 @@ class Msg(IntEnum):
     ABORT = 4  # discard everything for this dictation
     SHUTDOWN = 5
     PING = 6
+    # Long recordings (the tray recorder). A separate job beside the live
+    # dictation, sharing the same models; its audio is read from a WAV file the
+    # supervisor is writing, not streamed through this pipe.
+    REC_START = 7  # begin or resume transcribing a recording; JSON settings
+    REC_END = 8  # recording stopped; payload carries the final byte count
+    REC_ABORT = 9  # drop the recording job
 
     # worker -> supervisor
     PREVIEW = 20  # provisional text for the current chunk
@@ -49,6 +55,17 @@ class Msg(IntEnum):
     READY = 24  # models loaded and usable
     PONG = 25
     PENDING = 26  # whether speech is buffered that has not been committed yet
+    REC_READY = 27  # recording job accepted, models loaded
+    REC_COMMIT = 28  # one chunk of a recording transcribed
+    REC_PROGRESS = 29  # audio consumed without text (silence dropped)
+    REC_DONE = 30  # every byte of the recording has been transcribed
+    REC_ERROR = 31  # a recording chunk could not be transcribed
+
+
+# Messages that belong to the recording job rather than the live dictation.
+RECORDING_REPLIES = frozenset(
+    {Msg.REC_READY, Msg.REC_COMMIT, Msg.REC_PROGRESS, Msg.REC_DONE, Msg.REC_ERROR}
+)
 
 
 class ProtocolError(Exception):
