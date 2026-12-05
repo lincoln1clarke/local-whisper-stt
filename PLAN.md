@@ -211,6 +211,40 @@ The lever that actually matters on this workload is vocabulary biasing, where Wh
 Decision: **stay on Whisper large-v3. Do not benchmark alternatives.** Revisit only if
 trailing hallucination proves genuinely disruptive in daily use.
 
+### Benchmarked anyway, December 2026: still Whisper
+
+The question came back once newer NVIDIA models appeared, so it was measured rather
+than argued. 200 real dictations from `logs/` (2.84 h, a quarter of them chosen because
+they contain vocabulary terms), cut into 1,329 chunks by this app's own chunker, so every
+system saw identical audio one chunk at a time, as a live dictation does. Candidates ran
+under NVIDIA NeMo 3.0 on Windows with its GPU phrase boosting carrying the vocabulary.
+Outputs were judged blind (versions shuffled per dictation) by an LLM with the vocabulary
+list and topic context but no audio.
+
+| system | per chunk, median / p95 | judged best (3-way, 170 dictations) | vocabulary terms emitted |
+|---|---|---|---|
+| Whisper turbo + hotwords (this app) | 610 / 820 ms | **50** | **most** |
+| Parakeet TDT 0.6B v2 + boosting | 307 / 518 ms | 41 | fewer |
+| Nemotron-Labs Unified ASR 0.6B + boosting | 425 / 788 ms | 41 | fewest; 17 empty chunks |
+
+Nemotron 3.5 ASR Streaming 0.6B, judged head to head on 50 dictations, lost to Whisper
+40-3. Nemotron 3.5 Transcribe (34B) does not fit an 8 GB card.
+
+What it established:
+
+- **No accuracy gain.** On one speaker with a close microphone the three leaders are
+  within noise of each other, exactly as argued above.
+- **Whisper's hotwords beat NeMo's phrase boosting** on the terms that matter, and the
+  vocabulary earns its place: without it Whisper's hits on the listed terms fell by a
+  fifth, and one term to zero.
+- **Parakeet's only advantage is speed** -- 172 ms per chunk without boosting, worst case
+  0.33 s. Boosting nearly doubles that on Windows (no Triton) for a handful of extra hits.
+  Release latency here is already ~0.5 s, so speed buys little.
+- Adopting any of them means PyTorch and NeMo in the worker, which *Security* rules out.
+
+**Decision, confirmed: Whisper turbo with hotwords.** Revisit only for a model that claims
+a real accuracy gain on conversational English, not for speed.
+
 ### Model provenance and location
 
 The `faster-whisper` shorthands resolve to third-party CTranslate2 conversions:
@@ -963,6 +997,9 @@ the cap and returns over-long chunks; caught by a test before it shipped.
   saying where the audio is.
 - A chunk that fails twice becomes a visible `[transcription failed for
   1:23-1:35 ...]` in the text rather than a silent gap.
+- A microphone that delivers nothing for 3 s mid-recording is reopened. Sleep and
+  resume, or a headset unplugged, can leave `waveIn` silently dead, and the recording
+  would otherwise carry on capturing nothing. What was captured is already on disk.
 - The idle eviction skips the worker while a recording needs it. Its pipe goes
   quiet -- the audio arrives by file -- so the old test of "idle" would kill it.
 

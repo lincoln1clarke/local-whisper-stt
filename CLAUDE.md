@@ -166,7 +166,7 @@ this to users; keep the two in step.
 ## Tests
 
 ```
-.venv\Scripts\python -m pytest tests\ -q            # 571 fast, no GPU
+.venv\Scripts\python -m pytest tests\ -q            # 574 fast, no GPU
 .venv\Scripts\python -m pytest tests\ -q -m slow    # 34, real models on the GPU
 ```
 

@@ -215,6 +215,41 @@ class TestRecording:
         assert status.audio_s == pytest.approx(10)
         assert status.remaining_s == pytest.approx(6)
 
+    def test_a_microphone_that_goes_silent_is_reopened(self, make):
+        """Sleep, or a headset unplugged, can leave waveIn delivering nothing."""
+        manager = make()
+        manager.start_recording()
+        manager.mics[0].pending = b"\x01\x00" * 800
+        manager.tick()
+        manager.job.last_audio -= 10
+        manager.tick()
+        assert len(manager.mics) == 2 and manager.mics[0].stopped and manager.mics[1].started
+        assert manager.job.recorder is manager.mics[1]
+        manager.mics[1].pending = b"\x02\x00" * 800
+        manager.tick()
+        assert wavfile.pcm_bytes_on_disk(manager.job.wav) == 3200, "nothing lost either side"
+
+    def test_a_working_microphone_is_left_alone(self, make):
+        manager = make()
+        manager.start_recording()
+        for _ in range(5):
+            manager.mics[0].pending = b"\x01\x00" * 800
+            manager.tick()
+        assert len(manager.mics) == 1
+
+    def test_a_reopen_that_fails_keeps_the_recording_going(self, make):
+        manager = make()
+        manager.start_recording()
+        manager.job.last_audio -= 10
+
+        def no_device(**kwargs):
+            raise OSError("no device")
+
+        manager.recorder_factory = no_device
+        manager.tick()
+        assert manager.status().state == "recording"
+        assert manager.stop_recording()["ok"], "it can still be stopped normally"
+
     def test_a_runaway_recording_stops_itself(self, make):
         manager = make(recording__max_minutes=1)
         manager.start_recording()

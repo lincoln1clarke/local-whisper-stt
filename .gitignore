@@ -8,3 +8,7 @@ logs/
 *.opus
 config.local.json
 *.local.md
+
+# Local only: personal transcripts and notes, never published
+research/
+answers/

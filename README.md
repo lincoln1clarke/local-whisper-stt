@@ -75,7 +75,9 @@ even when `logging.enabled` is false -- the transcript is the point.
 The audio is written to disk as it is captured and the worker reads it from
 there, so a recording survives the worker crashing or being restarted: it picks
 up from the last finished chunk. If the whole app stops part-way, the next
-start finishes the transcript into the same file.
+start finishes the transcript into the same file. If the microphone stops
+delivering -- the laptop slept, a headset came out -- it is reopened within a
+few seconds and the recording carries on.
 
 The microphone is open for as long as it records; the hotkey can still be used
 at the same time, and what you say into it is captured by both.
@@ -178,7 +180,7 @@ tests point.
 ## Tests
 
 ```
-pytest              571 fast tests
+pytest              574 fast tests
 pytest -m slow      34 more, needing the models and a GPU
 ```
 

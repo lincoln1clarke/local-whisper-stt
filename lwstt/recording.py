@@ -40,6 +40,9 @@ from .core.config import Config
 from .core.protocol import Msg
 
 TICK_S = 0.1
+# waveIn delivers a buffer every ~100 ms while it works. Silence from it this
+# long means the device is gone: the laptop slept, or a headset came out.
+MIC_STALL_S = 3.0
 # Restarts of the worker in a row without progress before giving up on the job.
 MAX_ATTEMPTS = 3
 RETRY_DELAY_S = 2.0
@@ -90,6 +93,7 @@ class Job:
     retry_at: float = 0.0
     recovering: bool = False
     last_reply: float = field(default_factory=time.monotonic)
+    last_audio: float = field(default_factory=time.monotonic)
 
     @property
     def wav(self) -> Path:
@@ -292,8 +296,12 @@ class RecordingManager:
                 return
             if job.recorder is not None:
                 data = job.recorder.read_available()
+                now = time.monotonic()
                 if data and job.writer:
                     job.writer.append(data)
+                    job.last_audio = now
+                elif now - job.last_audio > MIC_STALL_S:
+                    self._reopen_microphone(job)
                 limit = self.config.recording.max_minutes * 60
                 if job.writer and job.writer.seconds > limit:
                     self.log("recording: hit recording.max_minutes; stopping")
@@ -306,6 +314,34 @@ class RecordingManager:
             # generation (or none) and resumes the job from its last result.
             self.log("recording: no word from the worker; restarting it")
             wedged.stop(timeout=3.0)
+
+    def _reopen_microphone(self, job: Job) -> None:
+        """The microphone stopped delivering mid-recording; open it again.
+
+        Sleep and resume, or unplugging a headset, can leave waveIn silently
+        dead -- the recording would carry on capturing nothing at all. What was
+        captured is already on disk; this only gets the rest. If no device can
+        be opened, try again after the next stall interval rather than ending
+        the recording, which the user may come back to.
+        """
+        job.last_audio = time.monotonic()
+        old, job.recorder = job.recorder, None
+        try:
+            old.stop()
+            if job.writer:
+                job.writer.append(old.read_available())
+        except Exception:
+            pass
+        try:
+            recorder = self.recorder_factory(
+                sample_rate=job.sample_rate, device=self.config.audio.input_device
+            )
+            recorder.start()
+            job.recorder = recorder
+            self.log("recording: the microphone stopped delivering audio; reopened it")
+        except Exception as exc:
+            job.recorder = old  # keep the slot "recording"; retried next stall
+            self.log(f"recording: the microphone stopped and could not be reopened: {exc}")
 
     def _wedged_worker(self, job: Job):
         """The worker, if it holds this job and has stopped answering for it."""
