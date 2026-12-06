@@ -23,6 +23,11 @@ user before doing anything in **Decisions that are the user's, not yours**.
   is in this repo.
 - **Records every dictation to disk** as audio plus text, unencrypted, forever,
   by default. See the logging decision below.
+- Adds a **permanent microphone icon to the notification area**: the tray
+  recorder, for long recordings transcribed to a file. While it records, the
+  microphone stays open until the user presses Stop, and those recordings are
+  kept in `logs\` as audio plus text **even if dictation logging is off** —
+  the transcript is the point of them.
 
 ## Decisions that are the user's, not yours
 
@@ -30,7 +35,9 @@ Ask before each. Do not assume.
 
 1. **Dictation logging** — on by default, and it keeps audio *and* transcripts of
    everything said, including anything dictated into a password field. Confirm
-   they want it, or set `logging.enabled: false` in `config.json`.
+   they want it, or set `logging.enabled: false` in `config.json`. Tray
+   recordings are saved either way; `recording.enabled: false` removes the tray
+   recorder entirely if they do not want it.
 2. **Firewall rules** — `tools\firewall.ps1` blocks this venv's interpreter from
    the network in both directions. Recommended, needs an elevated prompt, and it
    stops `pip` from working in this venv until lifted.
@@ -44,8 +51,9 @@ Ask before each. Do not assume.
 
 **On macOS, this needs a port, and you can do most of it — go to "Porting to
 macOS" at the end of this file first, then come back.** Do not tell the user it
-is impossible. The platform-specific code is confined to `lwstt/win/` (~1,070
-lines) and is imported from exactly five lines in `supervisor.py`; everything
+is impossible. The platform-specific code is confined to `lwstt/win/` (~2,230
+lines, half of it the tray popup) and is imported from six lines in
+`supervisor.py`; everything
 else — the chunker, the diff, the typing state machine, the worker protocol, the
 config — is plain Python that runs anywhere, and `tests/test_architecture.py`
 already fails if `lwstt/core/` imports `ctypes` at all.
@@ -216,8 +224,8 @@ Tell the user: while these rules are on, `pip` cannot install into this venv.
 ## Phase 7 — Verify properly
 
 ```powershell
-.\.venv\Scripts\python -m pytest tests\ -q            # 432, no GPU needed
-.\.venv\Scripts\python -m pytest tests\ -q -m slow    # 32, loads the real models
+.\.venv\Scripts\python -m pytest tests\ -q            # 578, no GPU needed
+.\.venv\Scripts\python -m pytest tests\ -q -m slow    # 34, loads the real models
 ```
 
 The slow tests spawn real worker subprocesses and transcribe synthesised speech
@@ -240,11 +248,26 @@ their editor — that is the only check that covers the whole path.
 .\.venv\Scripts\python app.py --status
 ```
 
+Then the tray recorder. Windows 11 puts new tray icons in the overflow (`^`);
+show the user where it is and suggest dragging it onto the taskbar, or turning
+it on under *Settings > Personalization > Taskbar > Other system tray icons*.
+Click it, **Record**, say a sentence, click again, **Stop**. The popup shows a
+path; the file there should hold the sentence within a few seconds. The same
+can be scripted, which is a quicker check:
+
+```powershell
+.\.venv\Scripts\python app.py --record          # prints the transcript path
+.\.venv\Scripts\python app.py --stop-recording
+.\.venv\Scripts\python app.py --recording       # "last_state": "done" once written
+```
+
 ## Phase 8 — Optional: start at logon (ask first)
 
 Put a shortcut to `pythonw app.py` in `shell:startup`, with "Start in" set to the
-repo directory. It costs about 23 MB resident while idle; the worker holding the
-models is spawned on demand and evicted after 15 idle minutes.
+repo directory. It costs about 26 MB resident while idle; the worker holding the
+models is spawned on demand and evicted after 15 idle minutes. The shortcut runs
+whatever is checked out in that directory, so the tray recorder comes and goes
+with the branch.
 
 ---
 
@@ -273,16 +296,19 @@ decisions that are not yours to make.
 
 ### What actually has to change
 
-Everything OS-specific is in `lwstt/win/`, imported from five lines in
-`supervisor.py`. Build a `lwstt/mac/` twin exposing the same names and redirect
-those imports. Nothing else should need to move.
+Everything OS-specific is in `lwstt/win/`, imported from six lines in
+`supervisor.py` (the tray's lazily, in `start()`). Build a `lwstt/mac/` twin
+exposing the same names and redirect those imports. Nothing else should need to
+move: `lwstt/recording.py`, which runs the tray recorder, takes its microphone
+as a factory and its indicator as an object, and imports nothing from `win/`.
 
 | File | Does | macOS counterpart to investigate |
 |---|---|---|
 | `hook.py` | global hotkey via `WH_KEYBOARD_LL` | `CGEventTap` |
 | `sendinput.py` | types Unicode via `SendInput` | `CGEventCreateKeyboardEvent` + `CGEventKeyboardSetUnicodeString` |
 | `audio.py` | 16 kHz mono capture via `winmm` | CoreAudio / AVAudioEngine |
-| `indicator.py` | the recording dot | a borderless `NSWindow`, or a status-bar item |
+| `indicator.py` | the recording dot, and the recorder's square | a borderless `NSWindow`, or a status-bar item |
+| `tray.py` | the tray recorder: icon, popup, clipboard (GDI via `ctypes`) | an `NSStatusItem` with an `NSPopover` or `NSMenu`; `NSPasteboard`. Keep its rule: its own thread, never the hotkey's. What the popup *says* is in `lwstt/core/tray_view.py` and needs no port. |
 | `keys.py` | virtual key codes | macOS keycodes |
 | `system.py` | focused window, battery, beep, single instance | `NSWorkspace`, IOKit, `NSSound` |
 

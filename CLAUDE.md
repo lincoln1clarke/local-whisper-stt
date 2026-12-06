@@ -105,7 +105,7 @@ behind it.
 
 ## The supervisor must stay light
 
-The supervisor is always resident (~23 MB). It is **stdlib and ctypes only** —
+The supervisor is always resident (~26 MB with the tray recorder). It is **stdlib and ctypes only** —
 no numpy, no faster-whisper, no ctranslate2, no onnxruntime, no torch, no
 sounddevice. That constraint is the entire reason for the two-process split; an
 import in the wrong module silently costs ~300 MB of resident RAM.

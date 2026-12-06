@@ -15,7 +15,7 @@ a guide for an agent rather than a script.
 
 **Windows works out of the box. macOS needs a port, and an agent can do most of
 it.** Everything that touches the operating system lives in one place —
-`lwstt/win/`, about 1,100 lines — and the tests enforce that the rest stays free
+`lwstt/win/`, about 2,200 lines, half of it the tray popup — and the tests enforce that the rest stays free
 of it. The design, the chunker, the typing state machine and the worker protocol
 are all platform-neutral. See **Porting it to macOS** below and the porting
 section of `INSTALL.md`.
@@ -218,6 +218,10 @@ transcript with per-segment timestamps, for a possible future fine-tune.
 This means **anything you dictate is stored, in audio and in text**, including
 into a password field. `logging.enabled: false` turns it off.
 
+Recordings from the tray recorder are kept in the same folders (`rec-*`) even
+when logging is off -- the transcript is what they are for. Delete them by hand,
+or set `recording.enabled: false` to remove the recorder.
+
 ## Staying offline
 
 Nothing here needs the network: the models live in `%USERPROFILE%\ai-models\`
@@ -259,11 +263,13 @@ so much as imports `ctypes`:
 
 | | lines | portable? |
 |---|---|---|
-| `lwstt/core/`, `supervisor.py`, `worker_client.py`, `control.py` | ~1,970 | yes, unchanged |
-| `lwstt/win/` — hook, typing, audio, indicator, keys, system | ~1,070 | no, needs a `lwstt/mac/` twin |
+| `lwstt/core/`, `supervisor.py`, `worker_client.py`, `control.py`, `recording.py` | ~3,350 | yes, unchanged |
+| `lwstt/win/` — hook, typing, audio, indicator, keys, system | ~1,120 | no, needs a `lwstt/mac/` twin |
+| `lwstt/win/tray.py` — the tray recorder's icon and popup | ~1,100 | no; a status-bar item on a Mac |
 
-Only `supervisor.py` imports the platform layer, at five import lines. That is
-the whole seam.
+Only `supervisor.py` imports the platform layer, at six import lines (the tray's
+lazily). That is the whole seam: the tray recorder's logic, `recording.py`, is
+handed its microphone and indicator rather than importing them.
 
 Two things genuinely differ and cannot be guessed for you:
 
