@@ -986,6 +986,16 @@ its closing pause at a time -- exactly what the live path sees. Shown a whole
 backlog, `decide()` finds a trailing pause past `max_chunk_s` before it applies
 the cap and returns over-long chunks; caught by a test before it shipped.
 
+**The forced cut is later than the hotkey's: 28 s, not 12** (`recording.max_chunk_s`).
+The hotkey's 12 s exists so typed text never trails the voice by much and so one
+pass never holds the GPU for long. Neither matters for text read afterwards, and a
+forced cut is where Whisper adds a stray capital and period mid-sentence, so the
+recorder uses nearly a whole 30 s window (28 s plus the 0.25 s cut padding stays
+inside one). Pauses still close chunks exactly as for the hotkey. The cost is the
+longest a dictation can wait behind a recording chunk: measured on this machine,
+0.48 s for a 12 s chunk, 0.72 s for 28 s. The read-ahead always covers one chunk
+plus its pause, or a cap above it would leave the chunker's window unable to fill.
+
 ### Robustness
 
 - A worker that holds the job but sends nothing for 90 s while audio is waiting

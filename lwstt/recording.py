@@ -395,6 +395,11 @@ class RecordingManager:
         )
         if job.total is not None:
             settings["total"] = job.total
+        # Same pause rule as the hotkey, a longer cap: see RecordingSection.
+        settings["chunking"] = {
+            **settings.get("chunking", {}),
+            "max_chunk_s": self.config.recording.max_chunk_s,
+        }
         return settings
 
     def _ensure_worker(self, job: Job) -> None:

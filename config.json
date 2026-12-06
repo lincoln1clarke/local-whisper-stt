@@ -80,6 +80,7 @@
   "recording": {
     "enabled": true,
     "max_minutes": 240,
-    "indicator": true
+    "indicator": true,
+    "max_chunk_s": 28.0
   }
 }

@@ -55,9 +55,11 @@ agent will not mistake, that this is not the transcript yet and to read the file
 again shortly. The finished text replaces it in one atomic rename. It is just
 the words -- no timestamps -- with paragraph breaks at long pauses.
 
-It transcribes **as you talk**, with the same VAD chunking as the hotkey and
-each chunk transcribed exactly once, so pressing Stop leaves only the last few
-seconds to do. While anything is still being transcribed the popup shows a
+It transcribes **as you talk**, each chunk exactly once. Chunks close at your
+pauses (a 1 s silence, as for the hotkey) or, if you never pause, at 28 s --
+nearly a whole Whisper window, where the hotkey cuts at 12 s to keep typed text
+close behind your voice. Pressing Stop leaves only the chunk you were in the
+middle of. While anything is still being transcribed the popup shows a
 spinner and how much audio is left, and a new recording cannot start until it
 finishes. The clock button lists recent recordings; click one to copy its path.
 Nothing is ever put on the clipboard unless you click.
@@ -157,6 +159,7 @@ The settings most worth touching:
 | `models.final_ac` | turbo | `faster-whisper-large-v3` is more accurate for ~0.5 s more per chunk. |
 | `recording.enabled` | true | The tray recorder. Off removes the icon entirely. |
 | `recording.max_minutes` | 240 | A recording left running stops itself here. Not a limit you should meet. |
+| `recording.max_chunk_s` | 28 | The recorder's forced cut when you never pause; pauses close chunks as for the hotkey. Higher than `chunking.max_chunk_s` because nobody is waiting on each chunk: fewer cuts mid-sentence. Keep it under 30, one Whisper window. |
 
 ## How it is put together
 
@@ -180,7 +183,7 @@ tests point.
 ## Tests
 
 ```
-pytest              574 fast tests
+pytest              578 fast tests
 pytest -m slow      34 more, needing the models and a GPU
 ```
 

@@ -418,7 +418,13 @@ class Worker:
 
         rate = int(rec.settings.get("sample_rate", 16000))
         bytes_per_s = rate * BYTES_PER_SAMPLE
-        limit = int(RECORDING_READ_AHEAD_S * rate) * BYTES_PER_SAMPLE
+        chunking = rec.settings.get("chunking", {})
+        gap_s = chunking.get("silence_gap_ms", 800) / 1000.0
+        max_chunk_s = float(chunking.get("max_chunk_s", 25.0))
+        # At least one chunk plus its closing pause, or the chunker's window
+        # could never fill and a recording would sit undecided until Stop.
+        read_ahead_s = max(RECORDING_READ_AHEAD_S, max_chunk_s + gap_s + 1.0)
+        limit = int(read_ahead_s * rate) * BYTES_PER_SAMPLE
         available = rec.total if rec.total is not None else wavfile.pcm_bytes_on_disk(rec.wav)
         want = min(limit - len(rec.open_pcm), available - rec.read_pos)
         if want > 0:
@@ -439,9 +445,6 @@ class Worker:
             return False
         rec.dirty = False
 
-        chunking = rec.settings.get("chunking", {})
-        gap_s = chunking.get("silence_gap_ms", 800) / 1000.0
-        max_chunk_s = float(chunking.get("max_chunk_s", 25.0))
         # The chunker sees no more than the live path ever would: one chunk
         # plus the pause that closes it. Shown a whole backlog, it would find a
         # trailing pause past max_chunk_s before applying the cap, and return

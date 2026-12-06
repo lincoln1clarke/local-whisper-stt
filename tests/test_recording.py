@@ -164,6 +164,17 @@ class TestStarting:
         assert Path(sent["wav"]).exists()
         assert sent["resume"] == {"consumed": 0, "chunk": 0}
 
+    def test_recordings_cut_at_their_own_longer_cap(self, make):
+        """Pauses close chunks as for the hotkey; only the forced cut is later."""
+        manager = make()
+        manager.worker_settings = lambda: {
+            "session": 0, "sample_rate": 16000,
+            "chunking": {"silence_gap_ms": 1000, "max_chunk_s": 12.0},
+        }
+        manager.start_recording()
+        sent = manager.worker.started[0]["chunking"]
+        assert sent == {"silence_gap_ms": 1000, "max_chunk_s": 28.0}
+
     def test_a_second_recording_is_refused_while_one_is_running(self, make):
         manager = make()
         first = manager.start_recording()

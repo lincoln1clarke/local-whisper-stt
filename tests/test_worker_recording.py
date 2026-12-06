@@ -214,6 +214,25 @@ class TestEveryChunkOnce:
             # A backlog must not produce longer chunks than live speech would.
             assert commit["end"] - commit["start"] <= 12.0 + 1e-3, commit
 
+    def test_a_recording_can_use_nearly_a_whole_whisper_window(self, worker):
+        """The tray recorder cuts at 28 s, not the hotkey's 12."""
+        pcm = tone(1000, 60.0) + silence(1.5)
+        chunking = {"silence_gap_ms": 1000, "max_chunk_s": 28.0}
+        start_recording(worker, pcm, chunking=chunking, total=len(pcm))
+        run_until_done(worker)
+        lengths = [c["end"] - c["start"] for c in rec_commits(worker)]
+        assert len(lengths) == 3, lengths
+        assert max(lengths) <= 28.0 + 1e-3
+        assert max(lengths) > 20, "the longer cap must actually be used"
+
+    def test_a_cap_beyond_the_read_ahead_still_decides(self, worker):
+        """A chunker window bigger than the read-ahead could never fill."""
+        pcm = tone(1000, 90.0) + silence(1.5)
+        start_recording(worker, pcm, chunking={"silence_gap_ms": 1000, "max_chunk_s": 40.0},
+                        total=len(pcm))
+        run_until_done(worker)
+        assert len(rec_commits(worker)) >= 3
+
     def test_the_read_ahead_keeps_memory_flat(self, worker, monkeypatch):
         """A two-hour backlog must not be read into memory at once."""
         pcm = (tone(1000, 1.0) + silence(1.5)) * 40  # 100 s

@@ -168,6 +168,13 @@ class RecordingSection:
     max_minutes: int = 240
     # The square beside the notification area while a recording is running.
     indicator: bool = True
+    # Longest chunk before a forced cut when you talk without pausing. The
+    # hotkey's chunking.max_chunk_s is 12 to keep typed text close behind the
+    # voice; a recording is read afterwards, so it can use nearly a whole
+    # Whisper window: fewer forced cuts, so fewer stray capitals and periods
+    # mid-sentence. Kept under 30 so a chunk plus the 0.25 s cut padding stays
+    # inside one window. Pauses still close chunks exactly as before.
+    max_chunk_s: float = 28.0
 
 
 @dataclass
@@ -235,6 +242,7 @@ _POSITIVE_INT_FIELDS = {
     ("logging", "bitrate_kbps"),
     ("output", "min_revision_interval_ms"),
     ("recording", "max_minutes"),
+    ("recording", "max_chunk_s"),
 }
 
 
