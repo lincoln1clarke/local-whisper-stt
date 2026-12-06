@@ -146,6 +146,7 @@ class RecordingManager:
         self.job: Job | None = None
         self._last_path = ""
         self._last_state = ""
+        self._last_scan = float("-inf")
         self._message = ""
         self._recover_queue: list[Path] = []
         self._stopping = threading.Event()
@@ -164,8 +165,32 @@ class RecordingManager:
         """True while a job needs the worker: the idle eviction must wait."""
         return self.job is not None
 
+    def _refresh_last(self) -> None:
+        """Offer the newest transcript that still exists.
+
+        A path whose file was deleted would copy fine and lead nowhere.
+        """
+        if self._last_path and Path(self._last_path).exists():
+            return
+        # The tray asks twice a second; with no recordings at all, do not
+        # rescan the log folders every time.
+        now = time.monotonic()
+        if now - self._last_scan < 5.0:
+            return
+        self._last_scan = now
+        try:
+            latest = self.history(limit=1)
+        except OSError:
+            latest = []
+        self._last_path = str(latest[0].path) if latest else ""
+        self._last_state = (
+            latest[0].state if latest and latest[0].state != "in progress" else ""
+        )
+
     def status(self) -> RecordingStatus:
         with self._lock:
+            if self.job is None:
+                self._refresh_last()
             job = self.job
             status = RecordingStatus(
                 path=self._last_path,
@@ -251,13 +276,8 @@ class RecordingManager:
             self.log(f"recording: recovery scan failed: {exc}")
         # The popup always offers the most recent transcript, even straight
         # after a restart -- it is the path most likely to be wanted again.
-        try:
-            latest = self.history(limit=1)
-        except OSError:
-            latest = []
-        if latest and not self._last_path:
-            self._last_path = str(latest[0].path)
-            self._last_state = latest[0].state if latest[0].state != "in progress" else ""
+        with self._lock:
+            self._refresh_last()
         self._thread = threading.Thread(target=self._run, name="lwstt-recording", daemon=True)
         self._thread.start()
 

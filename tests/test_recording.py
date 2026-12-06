@@ -549,6 +549,23 @@ class TestRecovery:
         finally:
             manager.shutdown()
 
+    def test_a_deleted_transcript_is_never_offered(self, make, tmp_path):
+        """Copying a path whose file is gone would hand an agent nothing."""
+        day = tmp_path / "logs" / "2026-12-05"
+        day.mkdir(parents=True)
+        older = day / "rec-090000-aaaaaa.txt"
+        newest = day / "rec-100000-bbbbbb.txt"
+        older.write_text("Older.\n", encoding="utf-8")
+        newest.write_text("Newest.\n", encoding="utf-8")
+        manager = make()
+        assert manager.status().path == str(newest)
+        newest.unlink()
+        manager._last_scan = float("-inf")
+        assert manager.status().path == str(older)
+        older.unlink()
+        manager._last_scan = float("-inf")
+        assert manager.status().path == ""
+
     def test_a_placeholder_whose_audio_is_gone_is_marked_incomplete(self, make, tmp_path):
         txt = self.interrupted(tmp_path, [])
         txt.with_suffix(".wav").unlink()
