@@ -1,7 +1,7 @@
 # Everything the app needs on any machine, CPU or GPU.
 # For an NVIDIA GPU, also install requirements-cuda.txt.
 anyio==4.14.2
-av==18.1.0
+av==19.0.2
 certifi==2026.7.22
 click==8.5.0
 colorama==0.4.6

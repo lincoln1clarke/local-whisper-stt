@@ -76,6 +76,17 @@ foreach ($exe in $exes) {
     Write-Host "replaced the $name launcher with a real interpreter"
 }
 
+# A copied interpreter loads python3XX.dll from its own folder first and then from
+# PATH. Without a copy beside it, it either fails (a uv-managed base is not on PATH)
+# or quietly loads whichever Python DLL of that version PATH reaches first -- the AWS
+# CLI ships one -- and runs on a different patch release than pyvenv.cfg says. Put
+# the base's own DLLs next to it so the venv runs exactly the interpreter it names.
+if ((Get-Item $exes[0]).Length -eq (Get-Item (Join-Path $home_ "python.exe")).Length) {
+    Get-ChildItem $home_ -Filter *.dll |
+        Where-Object { $_.Name -match '^(python3\d*|vcruntime140(_1)?)\.dll$' } |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $venv $_.Name) -Force }
+}
+
 # Always clear first: re-running must not stack duplicate rules, and a moved or
 # rebuilt venv would otherwise leave rules pointing at a path that no longer
 # exists while the new one is unprotected.

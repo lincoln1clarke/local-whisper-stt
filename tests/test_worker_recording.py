@@ -332,9 +332,9 @@ class TestLiveTimestamps:
 
 # -- the real thing ---------------------------------------------------------
 
-from lwstt.core.config import ModelsSection, expand_path  # noqa: E402
+from lwstt.core.config import expand_path, load_config  # noqa: E402
 
-MODEL_DIR = expand_path(ModelsSection.dir)
+MODEL_DIR = expand_path(load_config(Path(__file__).resolve().parent.parent / "config.json")[0].models.dir)
 TURBO = MODEL_DIR / "faster-whisper-large-v3-turbo"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 

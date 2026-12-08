@@ -15,15 +15,16 @@ from pathlib import Path
 
 import pytest
 
-from lwstt.core.config import ModelsSection, expand_path
+from lwstt.core.config import expand_path, load_config
 from lwstt.core.protocol import Msg
 from lwstt.worker_client import WorkerClient
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
-# Same source of truth as the app, so a machine that runs the app runs the
-# tests, and neither file names a user account.
-MODEL_DIR = expand_path(ModelsSection.dir)
+# Same source of truth as the app -- config.json with its config.local.json
+# overlay -- so a machine that runs the app runs the tests, wherever its models
+# live, and no tracked file names a user account.
+MODEL_DIR = expand_path(load_config(Path(__file__).resolve().parent.parent / "config.json")[0].models.dir)
 
 pytestmark = [
     pytest.mark.slow,
